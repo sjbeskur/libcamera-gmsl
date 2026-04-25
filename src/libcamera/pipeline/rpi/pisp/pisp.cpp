@@ -874,6 +874,28 @@ bool PipelineHandlerPiSP::match(DeviceEnumerator *enumerator)
 {
 	constexpr unsigned int numCfeDevices = 2;
 
+	auto acquireCfeDevice = [this, enumerator]() -> std::shared_ptr<MediaDevice> {
+		DeviceMatch cfe("rp1-cfe");
+		cfe.add("rp1-cfe-fe-image0");
+		cfe.add("rp1-cfe-fe-stats");
+		cfe.add("rp1-cfe-fe-config");
+
+		std::shared_ptr<MediaDevice> cfeDevice = acquireMediaDevice(enumerator, cfe);
+		if (cfeDevice)
+			return cfeDevice;
+
+		/*
+		 * Some kernels expose the PiSP frontend entities with underscores
+		 * instead of hyphens. Accept both naming schemes so user-space
+		 * remains compatible across those revisions.
+		 */
+		DeviceMatch cfeAlt("rp1-cfe");
+		cfeAlt.add("rp1-cfe-fe_image0");
+		cfeAlt.add("rp1-cfe-fe_stats");
+		cfeAlt.add("rp1-cfe-fe_config");
+		return acquireMediaDevice(enumerator, cfeAlt);
+	};
+
 	/*
 	 * Loop over all CFE instances, but return out once a match is found.
 	 * This is to ensure we correctly enumerate the camera when an instance
@@ -881,11 +903,7 @@ bool PipelineHandlerPiSP::match(DeviceEnumerator *enumerator)
 	 * device nodes due to a sensor subdevice failure.
 	 */
 	for (unsigned int i = 0; i < numCfeDevices; i++) {
-		DeviceMatch cfe("rp1-cfe");
-		cfe.add("rp1-cfe-fe-image0");
-		cfe.add("rp1-cfe-fe-stats");
-		cfe.add("rp1-cfe-fe-config");
-		std::shared_ptr<MediaDevice> cfeDevice = acquireMediaDevice(enumerator, cfe);
+		std::shared_ptr<MediaDevice> cfeDevice = acquireCfeDevice();
 
 		if (!cfeDevice) {
 			LOG(RPI, Debug) << "Unable to acquire a CFE instance";
@@ -1072,10 +1090,38 @@ int PipelineHandlerPiSP::platformRegister(std::unique_ptr<RPi::CameraData> &came
 	PiSPCameraData *data = static_cast<PiSPCameraData *>(cameraData.get());
 	int ret;
 
-	MediaEntity *cfeImage = cfe->getEntityByName("rp1-cfe-fe-image0");
+	/*
+	 * Some kernels expose PiSP FE entities with underscores instead of
+	 * hyphens (e.g. "rp1-cfe-fe_image0" vs "rp1-cfe-fe-image0"). Try the
+	 * hyphen form first, then fall back to the underscore form, mirroring
+	 * the same dual-match applied in match().
+	 */
+	auto getCfeFeEntity = [&cfe](const char *hyphenName,
+				     const char *underscoreName) -> MediaEntity * {
+		MediaEntity *entity = cfe->getEntityByName(hyphenName);
+		return entity ? entity : cfe->getEntityByName(underscoreName);
+	};
+
+	MediaEntity *cfeImage = getCfeFeEntity("rp1-cfe-fe-image0", "rp1-cfe-fe_image0");
+	/*
+	 * The embedded data channel was renamed from "rp1-cfe-csi2-ch1" to
+	 * "rp1-cfe-embedded" in some kernel versions. Try the old name first,
+	 * then the new name.
+	 */
 	MediaEntity *cfeEmbedded = cfe->getEntityByName("rp1-cfe-csi2-ch1");
-	MediaEntity *cfeStats = cfe->getEntityByName("rp1-cfe-fe-stats");
-	MediaEntity *cfeConfig = cfe->getEntityByName("rp1-cfe-fe-config");
+	if (!cfeEmbedded)
+		cfeEmbedded = cfe->getEntityByName("rp1-cfe-embedded");
+	MediaEntity *cfeStats = getCfeFeEntity("rp1-cfe-fe-stats", "rp1-cfe-fe_stats");
+	MediaEntity *cfeConfig = getCfeFeEntity("rp1-cfe-fe-config", "rp1-cfe-fe_config");
+
+	if (!cfeImage || !cfeEmbedded || !cfeStats || !cfeConfig) {
+		LOG(RPI, Error) << "Failed to locate required PiSP CFE entities:"
+				<< (cfeImage ? "" : " rp1-cfe-fe-image0")
+				<< (cfeEmbedded ? "" : " rp1-cfe-csi2-ch1/rp1-cfe-embedded")
+				<< (cfeStats ? "" : " rp1-cfe-fe-stats")
+				<< (cfeConfig ? "" : " rp1-cfe-fe-config");
+		return -ENODEV;
+	}
 	MediaEntity *ispInput = isp->getEntityByName("pispbe-input");
 	MediaEntity *IpaPrepare = isp->getEntityByName("pispbe-config");
 	MediaEntity *ispOutput0 = isp->getEntityByName("pispbe-output0");
@@ -1136,6 +1182,20 @@ int PipelineHandlerPiSP::platformRegister(std::unique_ptr<RPi::CameraData> &came
 	 * The below grouping is just for convenience so that we can easily
 	 * iterate over all streams in one go.
 	 */
+	/*
+	 * The IPA tuning may indicate embedded data support, but some sensor
+	 * paths (e.g. GMSL bridges) do not forward the embedded data stream.
+	 * Detect the mismatch here — before the embedded stream is added to
+	 * data->streams_ and its device opened — and clear sensorMetadata_ so
+	 * the rest of the pipeline does not attempt to use it.  This mirrors
+	 * the same check in the vc4 pipeline handler.
+	 */
+	if (data->sensorMetadata_ && !data->sensor_->embeddedDataFormat().code) {
+		LOG(RPI, Warning) << "IPA indicates embedded data support but sensor "
+				  << "reports no embedded format; disabling embedded data";
+		data->sensorMetadata_ = false;
+	}
+
 	data->streams_.push_back(&data->cfe_[Cfe::Output0]);
 	data->streams_.push_back(&data->cfe_[Cfe::Config]);
 	data->streams_.push_back(&data->cfe_[Cfe::Stats]);
@@ -1631,6 +1691,17 @@ int PiSPCameraData::platformConfigure(const RPi::RPiCameraConfiguration *rpiConf
 	 * supports it.
 	 */
 	V4L2SubdeviceFormat embeddedFormat = sensor_->embeddedDataFormat();
+	if (sensorMetadata_ && !embeddedFormat.code) {
+		/*
+		 * The IPA tuning says this sensor supports embedded data, but the
+		 * sensor driver (e.g. through a GMSL bridge) did not expose a valid
+		 * embedded bus format. Mirror the vc4 pipeline's behaviour and
+		 * fall back to operating without embedded data.
+		 */
+		LOG(RPI, Warning) << "Sensor claims embedded data support but reports "
+				  << "no embedded format; disabling embedded data";
+		sensorMetadata_ = false;
+	}
 	if (sensorMetadata_) {
 		static const std::map<uint32_t, V4L2PixelFormat> metaFormats{
 			{ MEDIA_BUS_FMT_META_8, V4L2PixelFormat(V4L2_META_FMT_GENERIC_8) },
@@ -1660,7 +1731,10 @@ int PiSPCameraData::platformConfigure(const RPi::RPiCameraConfiguration *rpiConf
 		}
 	}
 
-	configureEntities(rpiConfig->sensorFormat_, embeddedFormat);
+	ret = configureEntities(rpiConfig->sensorFormat_, embeddedFormat);
+	if (ret)
+		return ret;
+
 	configureCfe();
 
 	if (beEnabled_)
@@ -2157,10 +2231,12 @@ int PiSPCameraData::configureEntities(V4L2SubdeviceFormat sensorFormat,
 {
 	int ret = 0;
 
+	/*
+	 * CSI2 sink pad 0 is always the main image sink (→ from sensor).
+	 * CSI2 source pad indices vary by kernel; discovered dynamically below.
+	 * pisp-fe pad indices are hardware-defined and stable across kernels.
+	 */
 	constexpr unsigned int csiVideoSinkPad = 0;
-	constexpr unsigned int csiVideoSourcePad = 1;
-	constexpr unsigned int csiMetaSourcePad = 2;
-
 	constexpr unsigned int feVideoSinkPad = 0;
 	constexpr unsigned int feConfigSinkPad = 1;
 	constexpr unsigned int feVideo0SourcePad = 2;
@@ -2170,19 +2246,85 @@ int PiSPCameraData::configureEntities(V4L2SubdeviceFormat sensorFormat,
 	const MediaEntity *csi2 = csi2Subdev_->entity();
 	const MediaEntity *fe = feSubdev_->entity();
 
-	for (MediaLink *link : csi2->pads()[csiVideoSourcePad]->links()) {
-		if (link->sink()->entity()->name() == "rp1-cfe-csi2-ch0")
-			link->setEnabled(false);
-		else if (link->sink()->entity()->name() == "pisp-fe")
-			link->setEnabled(true);
+	/*
+	 * Discover CSI2 source pad indices dynamically. The layout varies:
+	 *
+	 *   Standard kernels (3 pads): pad 1 = video source, pad 2 = meta.
+	 *   GMSL kernels (8 pads): pads 0-3 are sinks, pads 4-7 are sources.
+	 *
+	 * We identify the primary video source pad as the first source pad that
+	 * carries a link to "rp1-cfe-csi2_ch0" (the bypass capture node). That
+	 * link always co-exists with the pisp-fe link on the same pad and
+	 * uniquely marks the main image path.
+	 *
+	 * The embedded source pad is identified by its link to rp1-cfe-embedded.
+	 */
+	const MediaPad *primaryVideoSourcePad = nullptr;
+	const MediaPad *embeddedSourcePad = nullptr;
+
+	for (const MediaPad *pad : csi2->pads()) {
+		if (!(pad->flags() & MEDIA_PAD_FL_SOURCE))
+			continue;
+		for (const MediaLink *link : pad->links()) {
+			const std::string &sinkName = link->sink()->entity()->name();
+			LOG(RPI, Debug) << "CSI2 source pad " << pad->index()
+					<< " → " << sinkName;
+			if (!primaryVideoSourcePad &&
+			    (sinkName == "rp1-cfe-csi2-ch0" || sinkName == "rp1-cfe-csi2_ch0"))
+				primaryVideoSourcePad = pad;
+			if (!embeddedSourcePad &&
+			    (sinkName == "rp1-cfe-csi2-ch1" || sinkName == "rp1-cfe-embedded"))
+				embeddedSourcePad = pad;
+		}
 	}
 
-	csi2->pads()[csiMetaSourcePad]->links()[0]->setEnabled(sensorMetadata_);
+	if (!primaryVideoSourcePad) {
+		LOG(RPI, Error) << "Cannot find primary CSI2 video source pad";
+		return -ENODEV;
+	}
 
-	fe->pads()[feConfigSinkPad]->links()[0]->setEnabled(true);
-	fe->pads()[feVideo0SourcePad]->links()[0]->setEnabled(true);
-	fe->pads()[feVideo1SourcePad]->links()[0]->setEnabled(false);
-	fe->pads()[feStatsSourcePad]->links()[0]->setEnabled(true);
+	unsigned int csiVideoSourcePad = primaryVideoSourcePad->index();
+	unsigned int csiMetaSourcePad = embeddedSourcePad ? embeddedSourcePad->index() : 0;
+
+	/*
+	 * Enable/disable links on the primary video source pad only.
+	 * Other source pads (e.g. GMSL secondary channels that also link to
+	 * pisp-fe) are intentionally left untouched.
+	 */
+	for (MediaLink *link : primaryVideoSourcePad->links()) {
+		const std::string &sinkName = link->sink()->entity()->name();
+		if (sinkName == "rp1-cfe-csi2-ch0" || sinkName == "rp1-cfe-csi2_ch0")
+			link->setEnabled(false);   /* disable bypass path */
+		else if (sinkName == "pisp-fe")
+			link->setEnabled(true);    /* enable FE path */
+	}
+
+	/* Enable/disable the embedded data link. */
+	if (embeddedSourcePad) {
+		for (MediaLink *link : embeddedSourcePad->links()) {
+			const std::string &sinkName = link->sink()->entity()->name();
+			if (sinkName == "rp1-cfe-csi2-ch1" || sinkName == "rp1-cfe-embedded")
+				link->setEnabled(sensorMetadata_);
+		}
+	}
+
+	/*
+	 * Manage pisp-fe pad links. Guard each access since some pads may have
+	 * no links in non-standard topologies (e.g. GMSL bridge setups).
+	 */
+	auto setFirstLink = [](const MediaEntity *entity, unsigned int padIndex,
+			       bool enabled) {
+		if (padIndex >= entity->pads().size())
+			return;
+		const auto &links = entity->pads()[padIndex]->links();
+		if (!links.empty())
+			links[0]->setEnabled(enabled);
+	};
+
+	setFirstLink(fe, feConfigSinkPad, true);
+	setFirstLink(fe, feVideo0SourcePad, true);
+	setFirstLink(fe, feVideo1SourcePad, false);
+	setFirstLink(fe, feStatsSourcePad, true);
 
 	const V4L2Subdevice::Stream imageStream{
 		csiVideoSinkPad,
@@ -2203,8 +2345,19 @@ int PiSPCameraData::configureEntities(V4L2SubdeviceFormat sensorFormat,
 				     V4L2_SUBDEV_ROUTE_FL_ACTIVE);
 
 	ret = csi2Subdev_->setRouting(&routing);
-	if (ret)
+	if (ret == -ENOTTY) {
+		/*
+		 * -ENOTTY means the entity does not implement V4L2 routing at
+		 * all; data flow is controlled by link state alone.  Any other
+		 * error (e.g. -EINVAL from wrong pad indices) is a real failure.
+		 */
+		LOG(RPI, Debug) << "CSI2 setRouting not supported (ENOTTY);"
+				<< " using link-based routing";
+		ret = 0;
+	} else if (ret) {
+		LOG(RPI, Error) << "CSI2 setRouting failed: " << ret;
 		return ret;
+	}
 
 	ret = csi2Subdev_->setFormat(imageStream, &sensorFormat);
 	if (ret)

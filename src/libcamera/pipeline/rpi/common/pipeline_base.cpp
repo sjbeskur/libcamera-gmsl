@@ -710,6 +710,8 @@ int PipelineHandlerBase::start(Camera *camera, const ControlList *controls)
 	for (const auto stream : data->streams_) {
 		ret = stream->dev()->streamOn();
 		if (ret) {
+			LOG(RPI, Error) << "Failed to start stream: " << stream->name()
+					<< " (" << stream->dev()->deviceNode() << ")";
 			stop(camera);
 			return ret;
 		}

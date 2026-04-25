@@ -6,7 +6,9 @@
  */
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <cstring>
 #include <mutex>
 #include <string>
 #include <sys/mman.h>
@@ -312,8 +314,19 @@ int32_t IpaPiSP::platformInit(const InitParams &params,
 					  PROT_READ | PROT_WRITE, MAP_SHARED,
 					  beFD_.get(), 0));
 
-	if (!fe_ || !be_) {
-		LOG(IPARPI, Error) << "Unable to map FE/BE handles!";
+	if (fe_ == MAP_FAILED || be_ == MAP_FAILED) {
+		int err = errno;
+
+		if (fe_ != MAP_FAILED && fe_)
+			munmap(fe_, sizeof(FrontEnd));
+		if (be_ != MAP_FAILED && be_)
+			munmap(be_, sizeof(BackEnd));
+
+		fe_ = nullptr;
+		be_ = nullptr;
+
+		LOG(IPARPI, Error) << "Unable to map FE/BE handles: "
+				   << strerror(err);
 		return -ENODEV;
 	}
 
